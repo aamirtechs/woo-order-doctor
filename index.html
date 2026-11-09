@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>woo-order-doctor by AamirTechs</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #f6f8fb; color: #1c2733; }
+header { background: #0b1f3a; color: #ffffff; padding: 28px 20px 22px; border-bottom: 4px solid #d4a72c; }
+header .wrap, main, footer .wrap { max-width: 880px; margin: 0 auto; }
+header h1 { margin: 0 0 6px; font-size: 28px; }
+header p { margin: 0; color: #c9d6e8; font-size: 15px; }
+main { padding: 24px 20px 8px; }
+.card { background: #ffffff; border-radius: 12px; padding: 20px; box-shadow: 0 1px 4px rgba(11, 31, 58, 0.12); }
+label { display: block; font-weight: 600; margin: 14px 0 6px; font-size: 14px; }
+label:first-child { margin-top: 0; }
+textarea { width: 100%; min-height: 180px; padding: 10px; border: 1px solid #c3cedd; border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+input[type="text"], input[type="number"], input[type="date"], select { padding: 8px 10px; border: 1px solid #c3cedd; border-radius: 8px; font-size: 14px; background: #ffffff; }
+.controls { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; }
+.controls .field label { margin-top: 0; }
+.checkline { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; padding-bottom: 9px; }
+.checkline input { width: 16px; height: 16px; }
+.buttons { margin-top: 18px; display: flex; flex-wrap: wrap; gap: 10px; }
+button { border: 0; border-radius: 8px; padding: 10px 18px; font-size: 14px; font-weight: 600; cursor: pointer; }
+button.primary { background: #0b1f3a; color: #ffffff; }
+button.primary:hover { background: #14315c; }
+button.secondary { background: #eef2f8; color: #0b1f3a; border: 1px solid #c3cedd; }
+button.accent { background: #d4a72c; color: #0b1f3a; }
+pre { background: #0b1f3a; color: #e8eef7; border-radius: 8px; padding: 14px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; font-size: 13px; min-height: 60px; }
+.hint { font-size: 13px; color: #5a6b82; margin-top: 6px; }
+footer { padding: 18px 20px 30px; color: #5a6b82; font-size: 13px; }
+footer a { color: #0b1f3a; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>woo-order-doctor</h1>
+    <p>Audit a WooCommerce orders CSV export for duplicate IDs, total mismatches and stuck orders.</p>
+  </div>
+</header>
+<main>
+  <div class="card">
+    <label for="file">Choose a file</label>
+    <input type="file" id="file" accept=".csv,text/csv,text/plain">
+    <label for="input">Or paste the orders CSV export</label>
+    <textarea id="input" placeholder="Order ID,Order Date,Order Status,Billing Email,Customer,Order Total,..."></textarea>
+
+    <div class="controls" style="margin-top:14px;">
+      <div class="field">
+        <label for="opt-asof">Reference date (optional)</label>
+        <input type="date" id="opt-asof">
+      </div>
+      <div class="field">
+        <label for="opt-pending">Pending days</label>
+        <input type="number" id="opt-pending" value="7" min="0" step="1">
+      </div>
+      <div class="field">
+        <label for="opt-tolerance">Tolerance</label>
+        <input type="text" id="opt-tolerance" value="0.01">
+      </div>
+      <div class="field">
+        <label for="opt-status">Only this status (optional)</label>
+        <input type="text" id="opt-status" placeholder="completed">
+      </div>
+    </div>
+    <div class="buttons">
+      <button type="button" class="primary" id="run">Run</button>
+      <button type="button" class="secondary" id="sample">Load sample</button>
+      <button type="button" class="accent" id="download" disabled>Download report</button>
+    </div>
+    <label for="output">Report</label>
+    <pre id="output">Your report will appear here.</pre>
+    <p class="hint">Line items are read as Name x 2 @ 15.00 entries separated by | or ; inside one cell, like the CLI.</p>
+  </div>
+</main>
+<footer>
+  <div class="wrap">
+    <p>Built by AamirTechs. <a href="https://aamirtechs.github.io/">All tools</a> | <a href="https://github.com/aamirtechs/woo-order-doctor">Source</a></p>
+    <p>Privacy: this tool runs 100% in your browser. Nothing is uploaded.</p>
+  </div>
+</footer>
+<script id="core">
+// woo-order-doctor core logic: a faithful port of woo_order_doctor.py.
+// Pure functions only, no DOM access. Money is integer cents (BigInt),
+// matching the Python Decimal cents arithmetic.
+// window.runTool(inputText, options) returns the CLI text report.
+// options: { asOf: "YYYY-MM-DD" (default: today), pendingDays: 7,
+//            tolerance: "0.01", status: "" (optional status filter),
+//            source: "input" (label shown on the first report line) }
+"use strict";
+
+var PAID_STATUSES = { completed: true, processing: true };
+var STUCK_STATUSES = { pending: true, "on-hold": true };
+var CHECKS = [
+  "duplicate order id",
+  "line item total mismatch",
+  "missing billing email",
+  "refunded but completed",
+  "negative total",
+  "zero value completed",
+  "stuck pending",
+  "unparseable line items"
+];
+var COLUMN_ALIASES = {
+  order_id: ["order id", "order number", "order no", "order_id", "id", "order"],
+  order_date: ["order date", "date created", "date", "created", "order_date", "date_created"],
+  status: ["order status", "status"],
+  billing_email: ["billing email", "billing email address", "email", "customer email", "billing_email"],
+  customer: ["customer", "billing name", "customer name"],
+  total: ["order total", "total", "order grand total", "grand total", "order_total"],
+  line_items: ["line items", "line item", "items", "line_items"],
+  line_item_total: ["line item total", "line items total", "items total", "line_item_total"],
+  refund_total: ["refund total", "refund amount", "total refunded", "refunded total", "refund_total"]
+};
+var ITEM_QTY_RE = /^(.*?)\s*x\s*(\d+)\s*@\s*(.+)$/;
+var ITEM_SINGLE_RE = /^(.*?)\s*@\s*(.+)$/;
+
+function InputError(message) { this.message = message; }
+InputError.prototype = Object.create(Error.prototype);
+
+function pyRepr(value) {
+  if (value === null || value === undefined) return "None";
+  var s = String(value);
+  var quote = "'";
+  if (s.indexOf("'") !== -1 && s.indexOf('"') === -1) quote = '"';
+  var out = quote;
+  for (var i = 0; i < s.length; i++) {
+    var ch = s.charAt(i);
+    var code = s.charCodeAt(i);
+    if (ch === "\\") out += "\\\\";
+    else if (ch === quote) out += "\\" + quote;
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (ch === "\t") out += "\\t";
+    else if (code < 32 || code === 127) {
+      var hex = code.toString(16);
+      out += "\\x" + (hex.length < 2 ? "0" + hex : hex);
+    } else out += ch;
+  }
+  return out + quote;
+}
+
+function parseCSVRows(text) {
+  var rows = [];
+  var row = [];
+  var field = "";
+  var inQuotes = false;
+  var fieldStarted = false;
+  var lineHasContent = false;
+  var i = 0;
+  function endField() { row.push(field); field = ""; fieldStarted = false; }
+  function endRow() {
+    endField();
+    if (lineHasContent || row.length > 1 || row[0] !== "") rows.push(row);
+    row = [];
+    lineHasContent = false;
+  }
+  while (i < text.length) {
+    var ch = text.charAt(i);
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text.charAt(i + 1) === '"') { field += '"'; i += 2; continue; }
+        inQuotes = false; i++; continue;
+      }
+      field += ch; i++; continue;
+    }
+    if (ch === '"' && !fieldStarted && field === "") {
+      inQuotes = true; fieldStarted = true; lineHasContent = true; i++; continue;
+    }
+    if (ch === ",") { endField(); lineHasContent = true; i++; continue; }
+    if (ch === "\r") {
+      if (text.charAt(i + 1) === "\n") i++;
+      endRow(); i++; continue;
+    }
+    if (ch === "\n") { endRow(); i++; continue; }
+    field += ch; fieldStarted = true; lineHasContent = true; i++;
+  }
+  if (field !== "" || fieldStarted || row.length > 0 || lineHasContent) endRow();
+  return rows;
+}
+
+// Parse a decimal string into integer cents (BigInt), rounding half up
+// (ties away from zero), like Decimal.quantize(CENT, ROUND_HALF_UP).
+// Returns null when the text is not a valid decimal.
+function decimalToCents(text) {
+  var m = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!m) return null;
+  var intPart = m[2] || "";
+  var fracPart = m[3] || "";
+  if (intPart === "" && fracPart === "") return null;
+  var digits = (intPart + fracPart).replace(/^0+(?=\d)/, "");
+  var exp = (m[4] ? parseInt(m[4], 10) : 0) - fracPart.length + 2;
+  var cents;
+  var d = BigInt(digits === "" ? "0" : digits);
+  if (exp >= 0) {
+    cents = d * (10n ** BigInt(exp));
+  } else {
+    var divisor = 10n ** BigInt(-exp);
+    var q = d / divisor;
+    var r = d % divisor;
+    if (r * 2n >= divisor) q += 1n;
+    cents = q;
+  }
+  if (m[1] === "-") cents = -cents;
+  return cents;
+}
+
+function parseMoney(value, field, label) {
+  if (typeof value !== "string") {
+    throw new InputError(label + ": " + field + " must be a number, got " + pyRepr(value));
+  }
+  var text = value.trim().replace(/,/g, "");
+  text = text.replace(/[$£€]/g, "");
+  text = text.trim();
+  if (!text) throw new InputError(label + ": " + field + " must not be empty");
+  var cents = decimalToCents(text);
+  if (cents === null) {
+    throw new InputError(label + ": " + field + " is not a valid amount: " + pyRepr(value));
+  }
+  return cents;
+}
+
+function parseOptionalMoney(value, field, label) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string" && !value.trim()) return null;
+  return parseMoney(value, field, label);
+}
+
+function moneyStr(cents) {
+  var neg = cents < 0n;
+  var abs = neg ? -cents : cents;
+  var whole = abs / 100n;
+  var frac = abs % 100n;
+  return (neg ? "-" : "") + whole.toString() + "." + (frac < 10n ? "0" : "") + frac.toString();
+}
+
+function isLeap(y) { return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0; }
+function daysInMonth(y, m) {
+  return [31, isLeap(y) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1];
+}
+
+// Returns days since the Unix epoch for a valid ISO date, mirroring
+// parse_iso_date in the Python CLI (date part is what matters here).
+function parseISODate(value, field, label) {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new InputError(label + ": " + field + " must be an ISO date string, got " + pyRepr(value));
+  }
+  var text = value.trim();
+  var datePart = text.split(/[ T]/)[0];
+  var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(datePart);
+  var days = null;
+  if (m) {
+    var y = +m[1], mo = +m[2], d = +m[3];
+    if (mo >= 1 && mo <= 12 && d >= 1 && d <= daysInMonth(y, mo)) {
+      days = Math.floor(Date.UTC(y, mo - 1, d) / 86400000);
+    }
+  }
+  if (days === null) {
+    throw new InputError(label + ": " + field + " is not a valid ISO date YYYY-MM-DD: " + pyRepr(value));
+  }
+  return days;
+}
+
+function normalizeStatus(raw) {
+  var text = String(raw).trim().toLowerCase();
+  if (text.indexOf("wc-") === 0) text = text.slice(3);
+  return text;
+}
+
+function parseLineItems(cell, label) {
+  if (cell === null || cell === undefined) return null;
+  var text = String(cell).trim();
+  if (!text) return null;
+  var separator = text.indexOf("|") !== -1 ? "|" : ";";
+  var total = 0n;
+  var segments = text.split(separator);
+  for (var i = 0; i < segments.length; i++) {
+    var segment = segments[i].trim();
+    if (!segment) continue;
+    var match = ITEM_QTY_RE.exec(segment);
+    if (match) {
+      var qty = parseInt(match[2], 10);
+      var price = parseMoney(match[3], "line_items", label);
+      total += price * BigInt(qty);
+      continue;
+    }
+    match = ITEM_SINGLE_RE.exec(segment);
+    if (match) {
+      total += parseMoney(match[2], "line_items", label);
+      continue;
+    }
+    return null;
+  }
+  return total;
+}
+
+function resolveColumns(fieldnames) {
+  if (!fieldnames || fieldnames.length === 0) throw new InputError("CSV has no header row");
+  var lookup = {};
+  fieldnames.forEach(function(rawName) {
+    if (rawName === null || rawName === undefined) return;
+    lookup[String(rawName).trim().toLowerCase()] = rawName;
+  });
+  var resolved = {};
+  Object.keys(COLUMN_ALIASES).forEach(function(logical) {
+    var aliases = COLUMN_ALIASES[logical];
+    for (var i = 0; i < aliases.length; i++) {
+      if (Object.prototype.hasOwnProperty.call(lookup, aliases[i])) {
+        resolved[logical] = lookup[aliases[i]];
+        break;
+      }
+    }
+  });
+  var missing = [];
+  ["order_id", "order_date", "status", "total"].forEach(function(name) {
+    if (!(name in resolved)) missing.push(name);
+  });
+  if (missing.length) {
+    throw new InputError("missing required column(s): " + missing.join(", "));
+  }
+  return resolved;
+}
+
+function cellOf(row, columns, logical) {
+  var rawName = columns[logical];
+  if (rawName === undefined) return null;
+  var v = row[rawName];
+  return v === undefined ? null : v;
+}
+
+function normalizeOrder(row, columns, index) {
+  var label = "row " + index;
+  var idVal = cellOf(row, columns, "order_id");
+  var orderId = (idVal || "").trim();
+  if (!orderId) throw new InputError(label + ": missing required field 'order_id'");
+  label = "order " + orderId;
+  var orderDate = parseISODate(cellOf(row, columns, "order_date"), "order_date", label);
+  var statusRaw = cellOf(row, columns, "status");
+  if (statusRaw === null || statusRaw === undefined || !String(statusRaw).trim()) {
+    throw new InputError(label + ": missing required field 'status'");
+  }
+  var status = normalizeStatus(String(statusRaw));
+  var total = parseMoney(cellOf(row, columns, "total"), "total", label);
+  var email = "";
+  if ("billing_email" in columns) email = (cellOf(row, columns, "billing_email") || "").trim();
+  var customer = "";
+  if ("customer" in columns) customer = (cellOf(row, columns, "customer") || "").trim();
+  var refundTotal = null;
+  if ("refund_total" in columns) {
+    refundTotal = parseOptionalMoney(cellOf(row, columns, "refund_total"), "refund_total", label);
+  }
+  var lineItemsSum = null;
+  var lineItemsUnparseable = false;
+  if ("line_items" in columns) {
+    var cell = cellOf(row, columns, "line_items");
+    if (cell !== null && cell !== undefined && String(cell).trim()) {
+      try {
+        lineItemsSum = parseLineItems(cell, label);
+      } catch (exc) {
+        if (exc instanceof InputError) lineItemsUnparseable = true; else throw exc;
+      }
+      if (lineItemsSum === null) lineItemsUnparseable = true;
+    }
+  }
+  if (lineItemsSum === null && "line_item_total" in columns) {
+    lineItemsSum = parseOptionalMoney(cellOf(row, columns, "line_item_total"), "line_item_total", label);
+  }
+  return {
+    id: orderId,
+    order_date: orderDate,
+    status: status,
+    total: total,
+    billing_email: email,
+    customer: customer,
+    refund_total: refundTotal !== null ? refundTotal : 0n,
+    line_items_sum: lineItemsSum,
+    line_items_unparseable: lineItemsUnparseable
+  };
+}
+
+function loadOrders(text) {
+  var clean = text.replace(/^\uFEFF+/, "");
+  var raw = parseCSVRows(clean);
+  var fieldnames = raw.length ? raw[0] : null;
+  var columns = resolveColumns(fieldnames);
+  var orders = [];
+  for (var r = 1; r < raw.length; r++) {
+    var cells = raw[r];
+    var allBlank = cells.every(function(v) { return v === null || v === undefined || !String(v).trim(); });
+    if (allBlank) continue;
+    var obj = {};
+    fieldnames.forEach(function(name, idx) {
+      obj[name] = idx < cells.length ? cells[idx] : null;
+    });
+    orders.push(normalizeOrder(obj, columns, r + 1));
+  }
+  return orders;
+}
+
+function padRight(s, w) { s = String(s); while (s.length < w) s += " "; return s; }
+function padLeft(s, w) { s = String(s); while (s.length < w) s = " " + s; return s; }
+
+function auditOrders(orders, referenceDays, pendingDays, toleranceCents) {
+  var findings = [];
+  var seenIds = {};
+  var statusCounts = {};
+  var grossTotal = 0n;
+  orders.forEach(function(order) {
+    statusCounts[order.status] = (statusCounts[order.status] || 0) + 1;
+    grossTotal += order.total;
+    var orderId = order.id;
+    function add(check, severity, message) {
+      findings.push({ order_id: orderId, check: check, severity: severity, message: message });
+    }
+    if (Object.prototype.hasOwnProperty.call(seenIds, orderId)) {
+      add("duplicate order id", "error", "order id " + orderId + " appears more than once in the export");
+    } else {
+      seenIds[orderId] = true;
+    }
+    if (order.total < 0n) {
+      add("negative total", "error", "order total is negative: " + moneyStr(order.total));
+    }
+    if (PAID_STATUSES[order.status] && order.total > 0n && !order.billing_email) {
+      add("missing billing email", "error", "paid order has no billing email");
+    }
+    if (order.status === "completed" && order.refund_total > 0n) {
+      add("refunded but completed", "error",
+        "order was refunded " + moneyStr(order.refund_total) + " but is still marked completed");
+    }
+    if (order.status === "completed" && order.total === 0n) {
+      add("zero value completed", "warning", "completed order has a zero total");
+    }
+    if (STUCK_STATUSES[order.status]) {
+      var ageDays = referenceDays - order.order_date;
+      if (ageDays > pendingDays) {
+        add("stuck pending", "warning",
+          "order has been " + order.status + " for " + ageDays + " days, over the " + pendingDays + " day threshold");
+      }
+    }
+    if (order.line_items_unparseable) {
+      add("unparseable line items", "warning", "line items cell could not be parsed, sum check skipped");
+    } else if (order.line_items_sum !== null && order.total >= 0n) {
+      var difference = order.line_items_sum - order.total;
+      var absDiff = difference < 0n ? -difference : difference;
+      if (absDiff > toleranceCents) {
+        add("line item total mismatch", "error",
+          "line items sum " + moneyStr(order.line_items_sum) + " but order total is " +
+          moneyStr(order.total) + " (difference " + moneyStr(difference) + ")");
+      }
+    }
+  });
+  var errors = 0, warnings = 0;
+  findings.forEach(function(f) { if (f.severity === "error") errors++; else warnings++; });
+  return {
+    total_orders: orders.length,
+    status_counts: statusCounts,
+    gross_total: grossTotal,
+    findings: findings,
+    error_count: errors,
+    warning_count: warnings
+  };
+}
+
+function isoFromDays(days) {
+  var dt = new Date(days * 86400000);
+  function p(n, w) { var s = String(n); while (s.length < w) s = "0" + s; return s; }
+  return p(dt.getUTCFullYear(), 4) + "-" + p(dt.getUTCMonth() + 1, 2) + "-" + p(dt.getUTCDate(), 2);
+}
+
+function formatText(report, source, referenceISO, pendingDays) {
+  var lines = [];
+  lines.push("WooCommerce orders audit: " + source);
+  lines.push("Reference date: " + referenceISO + " (pending threshold: " + pendingDays + " days)");
+  lines.push("");
+  lines.push("Orders: " + report.total_orders + " total, gross total " + moneyStr(report.gross_total));
+  var statuses = Object.keys(report.status_counts).sort();
+  if (statuses.length) {
+    lines.push("Statuses: " + statuses.map(function(s) {
+      return s + ": " + report.status_counts[s];
+    }).join(", "));
+  }
+  lines.push("");
+  lines.push("Findings: " + report.findings.length + " (" + report.error_count +
+             " errors, " + report.warning_count + " warnings)");
+  if (report.findings.length) {
+    lines.push("");
+    lines.push(padRight("Check", 26) + " " + padLeft("Errors", 6) + " " + padLeft("Warnings", 8));
+    CHECKS.forEach(function(check) {
+      var e = 0, w = 0;
+      report.findings.forEach(function(item) {
+        if (item.check === check) { if (item.severity === "error") e++; else w++; }
+      });
+      if (e || w) lines.push(padRight(check, 26) + " " + padLeft(e, 6) + " " + padLeft(w, 8));
+    });
+    lines.push("");
+    lines.push("Findings:");
+    report.findings.forEach(function(item) {
+      lines.push("[" + item.severity + "] order " + item.order_id + ": " + item.message);
+    });
+  }
+  return lines.join("\n") + "\n";
+}
+
+window.runTool = function(inputText, options) {
+  options = options || {};
+  var pendingDays = (options.pendingDays === undefined || options.pendingDays === null || options.pendingDays === "")
+    ? 7 : parseInt(options.pendingDays, 10);
+  if (isNaN(pendingDays) || pendingDays < 0) pendingDays = 7;
+  var toleranceCents;
+  try {
+    toleranceCents = (options.tolerance === undefined || options.tolerance === null || options.tolerance === "")
+      ? 1n : parseMoney(String(options.tolerance), "--tolerance", "tolerance");
+  } catch (exc) {
+    return "error: " + exc.message + "\n";
+  }
+  var referenceDays, referenceISO;
+  try {
+    if (options.asOf) {
+      referenceDays = parseISODate(String(options.asOf), "--as-of", "reference date");
+      referenceISO = String(options.asOf).trim().split(/[ T]/)[0];
+    } else {
+      var now = new Date();
+      referenceDays = Math.floor(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) / 86400000);
+      referenceISO = isoFromDays(referenceDays);
+    }
+  } catch (exc) {
+    return "error: " + exc.message + "\n";
+  }
+  var orders;
+  try {
+    orders = loadOrders(String(inputText == null ? "" : inputText));
+  } catch (exc) {
+    if (exc instanceof InputError) return "error: " + exc.message + "\n";
+    throw exc;
+  }
+  if (options.status) {
+    var wanted = normalizeStatus(String(options.status));
+    orders = orders.filter(function(o) { return o.status === wanted; });
+  }
+  var report = auditOrders(orders, referenceDays, pendingDays, toleranceCents);
+  var source = options.source ? String(options.source) : "input";
+  return formatText(report, source, referenceISO, pendingDays);
+};
+</script>
+<script>
+(function () {
+  var SAMPLE_TEXT = `Order ID,Order Date,Order Status,Billing Email,Customer,Order Total,Line Items,Refund Total
+1001,2026-11-02,completed,alice@example.com,Alice Reed,59.98,"Widget A x 2 @ 15.00 | Widget B x 1 @ 29.98",0.00
+1002,2026-11-03,processing,bob@example.com,Bob Lane,45.00,"Gadget C x 1 @ 40.00",0.00
+1003,2026-11-04,completed,,Carol Diaz,25.00,"Widget A x 1 @ 25.00",0.00
+1004,2026-10-20,completed,dana@example.com,Dana Kim,120.00,"Gadget D x 2 @ 60.00",120.00
+1005,2026-11-05,completed,eli@example.com,Eli Ford,0.00,,0.00
+1006,2026-11-01,processing,fay@example.com,Fay Moss,-15.00,,0.00
+1007,2026-10-01,pending,gus@example.com,Gus Hale,19.99,"Widget A x 1 @ 19.99",0.00
+1008,2026-11-05,pending,hal@example.com,Hal Ward,9.99,"Widget B x 1 @ 9.99",0.00
+1002,2026-11-03,processing,bob@example.com,Bob Lane,20.00,"Widget A x 1 @ 20.00",0.00
+1009,2026-09-01,on-hold,ida@example.com,Ida Cole,49.50,"Gadget C x 1 @ 49.50",0.00
+1010,2026-10-15,cancelled,jay@example.com,Jay Pope,30.00,"Widget A x 2 @ 15.00",0.00
+`;
+  var inputEl = document.getElementById("input");
+  var outputEl = document.getElementById("output");
+  var downloadBtn = document.getElementById("download");
+  var fileName = "";
+  var lastReport = "";
+
+  document.getElementById("file").addEventListener("change", function (event) {
+    var file = event.target.files && event.target.files[0];
+    if (!file) return;
+    fileName = file.name;
+    var reader = new FileReader();
+    reader.onload = function () { inputEl.value = String(reader.result || ""); };
+    reader.readAsText(file);
+  });
+  document.getElementById("sample").addEventListener("click", function () {
+    inputEl.value = SAMPLE_TEXT;
+    fileName = "";
+  });
+  document.getElementById("run").addEventListener("click", function () {
+    var options = {
+      asOf: document.getElementById("opt-asof").value,
+      pendingDays: document.getElementById("opt-pending").value,
+      tolerance: document.getElementById("opt-tolerance").value,
+      status: document.getElementById("opt-status").value,
+      source: fileName || "input"
+    };
+    lastReport = window.runTool(inputEl.value, options);
+    outputEl.textContent = lastReport;
+    downloadBtn.disabled = false;
+  });
+  downloadBtn.addEventListener("click", function () {
+    if (!lastReport) return;
+    var blob = new Blob([lastReport], { type: "text/plain;charset=utf-8" });
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement("a");
+    link.href = url;
+    link.download = "woo-order-doctor-report.txt";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  });
+})();
+</script>
+</body>
+</html>
