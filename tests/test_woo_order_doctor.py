@@ -72,6 +72,12 @@ class TestLineItems(unittest.TestCase):
 
 
 class TestMoney(unittest.TestCase):
+    def test_rejects_nonfinite_amounts(self):
+        for raw in ("NaN", "NaN42", float("nan"), "Infinity"):
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(InputError, "order 1: total"):
+                    parse_money(raw, "total", "order 1")
+
     def test_currency_symbol_and_commas(self):
         self.assertEqual(parse_money("$1,234.56", "total", "x"), Decimal("1234.56"))
 
